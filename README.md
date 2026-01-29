@@ -1,18 +1,16 @@
 # dingtalk-moltbot-connector
 
-将钉钉机器人连接到 [Moltbot](https://moltbot.com) / [Clawdbot](https://clawdbot.com) Gateway，支持 AI Card 流式响应。
+[钉钉](https://open.dingtalk.com/) channel plugin for [Moltbot](https://moltbot.com) / [Clawdbot](https://clawdbot.com) Gateway with AI Card streaming and session management.
 
-提供两种实现：
+## Features
 
-| | **TypeScript 插件** | **Python 独立连接器** |
-|---|---|---|
-| 运行方式 | Moltbot/Clawdbot 内置插件 | 独立进程 |
-| 入口文件 | `plugin.ts` | `src/dingtalk_moltbot_connector/` |
-| AI Card 流式 | 手动调用钉钉 REST API | 使用 `dingtalk-stream` SDK 内置方法 |
-| 图片处理 | system prompt 引导 + **后处理自动上传** | system prompt 引导 |
-| 安装方式 | `moltbot plugins install` | `pip install -e .` |
+- **Stream Mode** - No public IP required, uses DingTalk Stream WebSocket
+- **AI Card Streaming** - Real-time streaming responses with DingTalk AI Cards
+- **Session Management** - Full conversation history support via Moltbot runtime API
+- **Media Upload** - Automatic local image upload to DingTalk
+- **Markdown Support** - Rich text formatting with @mention support
 
-## 架构
+## Architecture
 
 ```mermaid
 graph LR
@@ -21,190 +19,129 @@ graph LR
         E["AI 流式卡片"] --> F["用户看到回复"]
     end
 
-    subgraph "Connector"
+    subgraph "plugin.ts (TypeScript)"
         B --> C["消息处理器"]
-        C -->|"HTTP SSE"| D["Gateway /v1/chat/completions"]
-        D -->|"流式 chunk"| C
+        C --> D["Moltbot Runtime API"]
+        D -->|"流式响应"| C
         C -->|"streaming API"| E
     end
 ```
 
-## 效果
+## Screenshots
+
 <img width="360" height="780" alt="image" src="https://github.com/user-attachments/assets/f2a3db5d-67fa-4078-b19c-a2acdff9f2bf" />
 <img width="360" height="780" alt="image" src="https://github.com/user-attachments/assets/c3e51c05-c44c-4bc4-8877-911ec471b645" />
 
+## Installation
 
-## 方式一：Moltbot / Clawdbot 插件（推荐）
-
-### 1. 安装插件
+### Via CLI
 
 ```bash
-# 远程安装
+# Remote installation
 clawdbot plugins install https://github.com/DingTalk-Real-AI/dingtalk-moltbot-connector.git
-# 后续插件升级
+
+# Upgrade plugin
 clawdbot plugins update dingtalk-connector
 
-# 或本地开发模式
+# Or local development mode
 git clone https://github.com/DingTalk-Real-AI/dingtalk-moltbot-connector.git
 clawdbot plugins install -l ./dingtalk-moltbot-connector
 ```
 
-### 2. 配置
+### Configuration
 
-在 `~/.moltbot/moltbot.json`（或 `~/.clawdbot/clawdbot.json`）中添加：
+Add to `~/.moltbot/moltbot.json` (or `~/.clawdbot/clawdbot.json`):
 
 ```json5
 {
   "channels": {
     "dingtalk": {
       "enabled": true,
-      "clientId": "dingxxxxxxxxx",       // 钉钉 AppKey
-      "clientSecret": "your_secret_here", // 钉钉 AppSecret
-      "gatewayToken": "",                 // 可选：Gateway 认证 token
-    }
-  },
-  "gateway": {
-    "http": {
-      "endpoints": {
-        "chatCompletions": {
-          "enabled": true
-        }
-      }
+      "clientId": "dingxxxxxxxxx",       // DingTalk AppKey
+      "clientSecret": "your_secret_here", // DingTalk AppSecret
+      "enableMediaUpload": true,          // Auto-upload local images
+      "systemPrompt": "You are a helpful assistant." // Optional
     }
   }
 }
 ```
 
-或者在Moltbot Dashboard页面配置
-<img width="1916" height="1996" alt="image" src="https://github.com/user-attachments/assets/00b585ca-c1df-456c-9c65-7345a718b94b" />
+Or configure via Moltbot Dashboard.
 
-
-### 3. 重启 Gateway
+### Restart Gateway
 
 ```bash
 clawdbot gateway restart
 ```
 
-验证：
+Verify installation:
 
 ```bash
-clawdbot plugins list               # 确认 dingtalk-connector 已加载
+clawdbot plugins list
 ```
 
----
+## Create DingTalk Bot
 
-## 方式二：独立 Python 连接器
-
-不依赖插件系统，独立运行的轻量桥接服务。
-
-### 前置条件
-
-- **Python** 3.10+
-- **Gateway** 已在本地或远程运行
-- **钉钉机器人** 已创建并配置为 Stream 模式
-
-### 1. 安装并启动
-
-```bash
-git clone https://github.com/DingTalk-Real-AI/dingtalk-moltbot-connector.git
-cd dingtalk-moltbot-connector
-pip install -e .
-
-# 交互式启动
-python examples/quick_start.py
-```
-
-**代码集成：**
-
-```python
-from dingtalk_moltbot_connector import MoltbotConnector
-
-connector = MoltbotConnector(
-    dingtalk_client_id="dingxxxxxxxxx",
-    dingtalk_client_secret="your_secret_here",
-    gateway_url="http://127.0.0.1:18789",
-)
-connector.start()
-```
-
----
-
-## 创建钉钉机器人
-
-1. 打开 [钉钉开放平台](https://open.dingtalk.com/)
-2. 进入 **应用开发** → **企业内部开发** → 创建应用
-3. 添加 **机器人** 能力，消息接收模式选择 **Stream 模式**
-4. 开通权限：
+1. Open [DingTalk Open Platform](https://open.dingtalk.com/)
+2. Go to **Application Development** → **Internal Development** → Create App
+3. Add **Robot** capability, select **Stream Mode** for message receiving
+4. Enable permissions:
    - `Card.Streaming.Write`
    - `Card.Instance.Write`
    - `qyapi_robot_sendmsg`
-5. **发布应用**，记录 **AppKey** 和 **AppSecret**
+5. **Publish App**, record **AppKey** and **AppSecret**
 
-## 配置参考
+## Configuration Reference
 
-| 配置项 | 环境变量 | 说明 |
-|--------|----------|------|
-| `clientId` / `dingtalk_client_id` | `DINGTALK_CLIENT_ID` | 钉钉 AppKey |
-| `clientSecret` / `dingtalk_client_secret` | `DINGTALK_CLIENT_SECRET` | 钉钉 AppSecret |
-| `gatewayToken` / `gateway_token` | `MOLTBOT_GATEWAY_TOKEN` | Gateway 认证 token（可选） |
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | boolean | `true` | Enable DingTalk channel |
+| `clientId` | string | *required* | DingTalk AppKey |
+| `clientSecret` | string | *required* | DingTalk AppSecret |
+| `enableMediaUpload` | boolean | `true` | Enable automatic image upload |
+| `systemPrompt` | string | `""` | Custom system prompt |
+| `dmPolicy` | string | `"open"` | DM policy: `open`, `pairing`, `allowlist` |
+| `allowFrom` | string[] | `[]` | Allowed sender IDs for `allowlist` policy |
+| `groupPolicy` | string | `"open"` | Group policy: `open`, `allowlist` |
+| `debug` | boolean | `false` | Enable debug logging |
 
-## 项目结构
+## Project Structure
 
 ```
 dingtalk-moltbot-connector/
-├── plugin.ts                 # TS 插件入口（Moltbot/Clawdbot）
-├── clawdbot.plugin.json      # Clawdbot 插件清单
-├── moltbot.plugin.json       # Moltbot 插件清单
-├── package.json              # npm 依赖（插件模式）
-├── src/                      # Python 独立连接器
-│   └── dingtalk_moltbot_connector/
-│       ├── __init__.py
-│       ├── connector.py      # MoltbotConnector 主类
-│       ├── handler.py        # 钉钉消息处理器
-│       ├── config.py         # 配置管理
-│       └── media.py          # 图片上传辅助
-├── examples/
-│   ├── quick_start.py        # 交互式快速启动
-│   ├── env_start.py          # 环境变量方式
-│   └── custom_prompt.py      # 自定义 prompt
-├── pyproject.toml            # Python 包配置
+├── plugin.ts                 # Plugin entry point
+├── clawdbot.plugin.json      # Clawdbot plugin manifest
+├── moltbot.plugin.json       # Moltbot plugin manifest
+├── package.json              # npm dependencies
+├── test_dedup.js            # Message deduplication tests
+├── test_plugin.test.js      # Comprehensive plugin tests
 └── LICENSE
 ```
 
-## 常见问题
+## Dependencies
 
-### Q: 钉钉机器人无响应
+| Package | Version | Purpose |
+|---------|---------|---------|
+| `dingtalk-stream` | `^2.1.4` | DingTalk Stream protocol client |
+| `axios` | `^1.6.0` | HTTP client for REST API |
 
-1. 确认 Gateway 正在运行：`curl http://127.0.0.1:18789/health`
-2. 确认机器人配置为 **Stream 模式**（非 Webhook）
-3. 确认 AppKey/AppSecret 正确
+## Troubleshooting
 
-### Q: AI Card 不显示，只有纯文本
+### Bot not responding
 
-需要开通权限 `Card.Streaming.Write` 和 `Card.Instance.Write`，并重新发布应用。
+1. Verify Gateway is running: `curl http://127.0.0.1:18789/health`
+2. Confirm bot is configured for **Stream Mode** (not Webhook)
+3. Check AppKey/AppSecret are correct
 
-### Q: 图片不显示
+### AI Card not showing, only plain text
 
-1. 确认 `enableMediaUpload: true`（默认开启）
-2. TS 插件会自动后处理上传，检查日志 `[DingTalk][Media]` 相关输出
-3. 确认钉钉应用有图片上传权限
+Enable permissions `Card.Streaming.Write` and `Card.Instance.Write`, then republish app.
 
-## 依赖
+### Images not displaying
 
-**TypeScript 插件：**
-
-| 包 | 用途 |
-|----|------|
-| `dingtalk-stream` | 钉钉 Stream 协议客户端 |
-| `axios` | HTTP 客户端 |
-| `form-data` | 图片上传 multipart |
-
-**Python 连接器：**
-
-| 包 | 用途 |
-|----|------|
-| `dingtalk-stream` | 钉钉 Stream 协议 + AI Card SDK |
-| `httpx` | 异步 HTTP 客户端（SSE 流） |
+1. Confirm `enableMediaUpload: true` (default)
+2. Check logs for `[DingTalk][Media]` output
+3. Verify DingTalk app has image upload permission
 
 ## License
 
