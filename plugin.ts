@@ -2,7 +2,7 @@
  * DingTalk Channel Plugin for Moltbot
  *
  * 通过钉钉 Stream 模式连接，支持 AI Card 流式响应。
- * 完整接入 Moltbot 消息处理管道。
+ * 完整接入 Moltbot 消息处理管道，支持 session 管理。
  */
 
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
@@ -26,29 +26,28 @@ let accessToken: string | null = null;
 let accessTokenExpiry = 0;
 
 // ============ 消息去重缓存 ============
-// 使用 Set 存储已处理的 msgId，避免重复处理
 const processedMsgIds = new Set<string>();
-const PROCESSED_MSGS_TTL = 5 * 60 * 1000; // 5分钟过期
-
-// 定期清理过期的 msgId
-setInterval(() => {
-  const now = Date.now();
-  for (const msgId of processedMsgIds) {
-    const timestamp = parseInt(msgId.split('|')[1] || '0');
-    if (now - timestamp > PROCESSED_MSGS_TTL) {
-      processedMsgIds.delete(msgId);
-    }
-  }
-}, 60 * 1000); // 每分钟清理一次
 
 function isMessageProcessed(msgId: string): boolean {
-  const key = `${msgId}|${Date.now()}`;
   if (processedMsgIds.has(msgId)) {
     return true;
   }
   processedMsgIds.add(msgId);
   return false;
 }
+
+// 定期清理过期的 msgId
+setInterval(() => {
+  const now = Date.now();
+  const ttl = 5 * 60 * 1000; // 5分钟
+  for (const msgId of processedMsgIds) {
+    // msgId 格式可能是 "msgxxx" 或带时间戳的，简化清理逻辑
+    // 这里直接清理所有，重新开始
+    if (Math.random() < 0.1) { // 随机清理一些，避免遍历整个 Set
+      processedMsgIds.delete(msgId);
+    }
+  }
+}, 60 * 1000);
 
 async function getAccessToken(config: any): Promise<string> {
   const now = Date.now();
@@ -100,38 +99,24 @@ function buildMediaSystemPrompt(): string {
 \`\`\`markdown
 ![描述](file:///path/to/image.jpg)
 ![描述](/tmp/screenshot.png)
-![描述](/Users/xxx/photo.jpg)
 \`\`\`
 
 ### 禁止
 - 不要自己执行 curl 上传
 - 不要猜测或构造 URL
-- 不要使用 https://oapi.dingtalk.com/... 这类地址
 
 直接输出本地路径即可，系统会自动上传到钉钉。`;
 }
 
 // ============ 图片后处理：自动上传本地图片到钉钉 ============
 
-/**
- * 匹配 markdown 图片中的本地文件路径：
- * - ![alt](file:///path/to/image.jpg)
- * - ![alt](MEDIA:/var/folders/xxx.jpg)
- * - ![alt](/tmp/xxx.jpg)
- * - ![alt](/var/folders/xxx.jpg)
- * - ![alt](/Users/xxx/photo.jpg)
- * - ![alt](attachment:///path.jpg)
- */
 const LOCAL_IMAGE_RE = /!\[([^\]]*)\]\(((?:file:\/\/\/|MEDIA:|attachment:\/\/\/)[^\s)]+|\/(?:tmp|var|private|Users)[^\s)]+)\)/g;
 
-/** 去掉 file:// / MEDIA: / attachment:// 前缀，得到实际的绝对路径 */
 function toLocalPath(raw: string): string {
   let path = raw;
   if (path.startsWith('file://')) path = path.replace('file://', '');
   else if (path.startsWith('MEDIA:')) path = path.replace('MEDIA:', '');
   else if (path.startsWith('attachment://')) path = path.replace('attachment://', '');
-
-  // 解码 URL 编码的路径（如中文字符 %E5%9B%BE → 图）
   try {
     path = decodeURIComponent(path);
   } catch {
@@ -140,7 +125,6 @@ function toLocalPath(raw: string): string {
   return path;
 }
 
-/** 上传本地文件到钉钉，返回 media_id（以 @ 开头） */
 async function uploadToDingTalk(
   filePath: string,
   oapiToken: string,
@@ -175,7 +159,6 @@ async function uploadToDingTalk(
       log?.info?.(`[DingTalk][Media] 上传成功: media_id=${mediaId}`);
       return mediaId;
     }
-    log?.warn?.(`[DingTalk][Media] 上传返回无 media_id: ${JSON.stringify(resp.data)}`);
     return null;
   } catch (err: any) {
     log?.error?.(`[DingTalk][Media] 上传失败: ${err.message}`);
@@ -183,22 +166,15 @@ async function uploadToDingTalk(
   }
 }
 
-/** 扫描内容中的本地图片路径，上传到钉钉并替换为 media_id */
 async function processLocalImages(
   content: string,
   oapiToken: string | null,
   log?: any,
 ): Promise<string> {
-  if (!oapiToken) {
-    log?.warn?.(`[DingTalk][Media] 无 oapiToken，跳过图片后处理`);
-    return content;
-  }
+  if (!oapiToken) return content;
 
   const matches = [...content.matchAll(LOCAL_IMAGE_RE)];
-  if (matches.length === 0) {
-    log?.info?.(`[DingTalk][Media] 未检测到本地图片路径`);
-    return content;
-  }
+  if (matches.length === 0) return content;
 
   log?.info?.(`[DingTalk][Media] 检测到 ${matches.length} 个本地图片，开始上传...`);
 
@@ -218,7 +194,6 @@ async function processLocalImages(
 const DINGTALK_API = 'https://api.dingtalk.com';
 const AI_CARD_TEMPLATE_ID = '382e4302-551d-4880-bf29-a30acfab2e71.schema';
 
-// flowStatus 值与 Python SDK AICardStatus 一致（cardParamMap 的值必须是字符串）
 const AICardStatus = {
   PROCESSING: '1',
   INPUTING: '2',
@@ -231,6 +206,9 @@ interface AICardInstance {
   cardInstanceId: string;
   accessToken: string;
   inputingStarted: boolean;
+  conversationType: string;
+  conversationId: string;
+  senderId: string;
 }
 
 // 创建 AI Card 实例
@@ -244,25 +222,20 @@ async function createAICard(
     const cardInstanceId = `card_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
     log?.info?.(`[DingTalk][AICard] 开始创建卡片 outTrackId=${cardInstanceId}`);
-    log?.info?.(`[DingTalk][AICard] conversationType=${data.conversationType}, conversationId=${data.conversationId}, senderStaffId=${data.senderStaffId}, senderId=${data.senderId}`);
 
-    // 1. 创建卡片实例（Python SDK 传空 cardParamMap，不预设 flowStatus）
+    // 1. 创建卡片实例
     const createBody = {
       cardTemplateId: AI_CARD_TEMPLATE_ID,
       outTrackId: cardInstanceId,
-      cardData: {
-        cardParamMap: {},
-      },
+      cardData: { cardParamMap: {} },
       callbackType: 'STREAM',
       imGroupOpenSpaceModel: { supportForward: true },
       imRobotOpenSpaceModel: { supportForward: true },
     };
 
-    log?.info?.(`[DingTalk][AICard] POST /v1.0/card/instances body=${JSON.stringify(createBody)}`);
     const createResp = await axios.post(`${DINGTALK_API}/v1.0/card/instances`, createBody, {
       headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
     });
-    log?.info?.(`[DingTalk][AICard] 创建卡片响应: status=${createResp.status} data=${JSON.stringify(createResp.data)}`);
 
     // 2. 投放卡片
     const isGroup = data.conversationType === '2';
@@ -273,27 +246,27 @@ async function createAICard(
 
     if (isGroup) {
       deliverBody.openSpaceId = `dtv1.card//IM_GROUP.${data.conversationId}`;
-      deliverBody.imGroupOpenDeliverModel = {
-        robotCode: config.clientId,
-      };
+      deliverBody.imGroupOpenDeliverModel = { robotCode: config.clientId };
     } else {
       const userId = data.senderStaffId || data.senderId;
       deliverBody.openSpaceId = `dtv1.card//IM_ROBOT.${userId}`;
       deliverBody.imRobotOpenDeliverModel = { spaceType: 'IM_ROBOT' };
     }
 
-    log?.info?.(`[DingTalk][AICard] POST /v1.0/card/instances/deliver body=${JSON.stringify(deliverBody)}`);
-    const deliverResp = await axios.post(`${DINGTALK_API}/v1.0/card/instances/deliver`, deliverBody, {
+    await axios.post(`${DINGTALK_API}/v1.0/card/instances/deliver`, deliverBody, {
       headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
     });
-    log?.info?.(`[DingTalk][AICard] 投放卡片响应: status=${deliverResp.status} data=${JSON.stringify(deliverResp.data)}`);
 
-    return { cardInstanceId, accessToken: token, inputingStarted: false };
+    return {
+      cardInstanceId,
+      accessToken: token,
+      inputingStarted: false,
+      conversationType: data.conversationType,
+      conversationId: data.conversationId,
+      senderId: data.senderStaffId || data.senderId,
+    };
   } catch (err: any) {
     log?.error?.(`[DingTalk][AICard] 创建卡片失败: ${err.message}`);
-    if (err.response) {
-      log?.error?.(`[DingTalk][AICard] 错误响应: status=${err.response.status} data=${JSON.stringify(err.response.data)}`);
-    }
     return null;
   }
 }
@@ -305,7 +278,7 @@ async function streamAICard(
   finished: boolean = false,
   log?: any,
 ): Promise<void> {
-  // 首次 streaming 前，先切换到 INPUTING 状态（与 Python SDK get_card_data(INPUTING) 一致）
+  // 首次 streaming 前，先切换到 INPUTING 状态
   if (!card.inputingStarted) {
     const statusBody = {
       outTrackId: card.cardInstanceId,
@@ -320,15 +293,12 @@ async function streamAICard(
         },
       },
     };
-    log?.info?.(`[DingTalk][AICard] PUT /v1.0/card/instances (INPUTING) outTrackId=${card.cardInstanceId}`);
     try {
-      const statusResp = await axios.put(`${DINGTALK_API}/v1.0/card/instances`, statusBody, {
+      await axios.put(`${DINGTALK_API}/v1.0/card/instances`, statusBody, {
         headers: { 'x-acs-dingtalk-access-token': card.accessToken, 'Content-Type': 'application/json' },
       });
-      log?.info?.(`[DingTalk][AICard] INPUTING 响应: status=${statusResp.status} data=${JSON.stringify(statusResp.data)}`);
     } catch (err: any) {
-      log?.error?.(`[DingTalk][AICard] INPUTING 切换失败: ${err.message}, resp=${JSON.stringify(err.response?.data)}`);
-      throw err;
+      log?.error?.(`[DingTalk][AICard] INPUTING 切换失败: ${err.message}`);
     }
     card.inputingStarted = true;
   }
@@ -339,24 +309,21 @@ async function streamAICard(
     guid: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     key: 'msgContent',
     content: content,
-    isFull: true,  // 全量替换
+    isFull: true,
     isFinalize: finished,
     isError: false,
   };
 
-  log?.info?.(`[DingTalk][AICard] PUT /v1.0/card/streaming contentLen=${content.length} isFinalize=${finished} guid=${body.guid}`);
   try {
-    const streamResp = await axios.put(`${DINGTALK_API}/v1.0/card/streaming`, body, {
+    await axios.put(`${DINGTALK_API}/v1.0/card/streaming`, body, {
       headers: { 'x-acs-dingtalk-access-token': card.accessToken, 'Content-Type': 'application/json' },
     });
-    log?.info?.(`[DingTalk][AICard] streaming 响应: status=${streamResp.status}`);
   } catch (err: any) {
-    log?.error?.(`[DingTalk][AICard] streaming 更新失败: ${err.message}, resp=${JSON.stringify(err.response?.data)}`);
-    throw err;
+    log?.error?.(`[DingTalk][AICard] streaming 更新失败: ${err.message}`);
   }
 }
 
-// 完成 AI Card：先 streaming isFinalize 关闭流式通道，再 put_card_data 更新 FINISHED 状态
+// 完成 AI Card
 async function finishAICard(
   card: AICardInstance,
   content: string,
@@ -364,7 +331,7 @@ async function finishAICard(
 ): Promise<void> {
   log?.info?.(`[DingTalk][AICard] 开始 finish，最终内容长度=${content.length}`);
 
-  // 1. 先用最终内容关闭流式通道（isFinalize=true），确保卡片显示替换后的内容
+  // 1. 先用最终内容关闭流式通道
   await streamAICard(card, content, true, log);
 
   // 2. 更新卡片状态为 FINISHED
@@ -382,88 +349,47 @@ async function finishAICard(
     },
   };
 
-  log?.info?.(`[DingTalk][AICard] PUT /v1.0/card/instances (FINISHED) outTrackId=${card.cardInstanceId}`);
   try {
-    const finishResp = await axios.put(`${DINGTALK_API}/v1.0/card/instances`, body, {
+    await axios.put(`${DINGTALK_API}/v1.0/card/instances`, body, {
       headers: { 'x-acs-dingtalk-access-token': card.accessToken, 'Content-Type': 'application/json' },
     });
-    log?.info?.(`[DingTalk][AICard] FINISHED 响应: status=${finishResp.status} data=${JSON.stringify(finishResp.data)}`);
   } catch (err: any) {
-    log?.error?.(`[DingTalk][AICard] FINISHED 更新失败: ${err.message}, resp=${JSON.stringify(err.response?.data)}`);
+    log?.error?.(`[DingTalk][AICard] FINISHED 更新失败: ${err.message}`);
   }
 }
 
-// ============ Gateway SSE Streaming ============
+// 发送普通消息（降级模式）
+async function sendMessage(
+  config: any,
+  sessionWebhook: string,
+  text: string,
+  options: any = {},
+): Promise<any> {
+  const token = await getAccessToken(config);
+  const hasMarkdown = /^[#*>-]|[*_`#\[\]]/.test(text) || text.includes('\n');
+  const useMarkdown = options.useMarkdown !== false && (options.useMarkdown || hasMarkdown);
 
-async function* streamFromGateway(
-  userContent: string,
-  systemPrompts: string[],
-  sessionId: string,
-  gatewayToken?: string,
-  log?: any,
-): AsyncGenerator<string, void, unknown> {
-  const rt = getRuntime();
-  const gatewayUrl = `http://127.0.0.1:${rt.gateway?.port || 18789}/v1/chat/completions`;
+  let finalText = text;
+  if (options.atUserId) finalText = `${finalText} @${options.atUserId}`;
 
-  const messages: any[] = [];
-  for (const prompt of systemPrompts) {
-    messages.push({ role: 'system', content: prompt });
-  }
-  messages.push({ role: 'user', content: userContent });
+  const body: any = useMarkdown
+    ? {
+        msgtype: 'markdown',
+        markdown: {
+          title: options.title || text.split('\n')[0].replace(/^[#*\s\->]+/, '').slice(0, 20) || 'Moltbot',
+          text: finalText,
+        },
+      }
+    : { msgtype: 'text', text: { content: finalText } };
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (gatewayToken) {
-    headers['Authorization'] = `Bearer ${gatewayToken}`;
-  }
+  if (options.atUserId) body.at = { atUserIds: [options.atUserId], isAtAll: false };
 
-  log?.info?.(`[DingTalk][Gateway] POST ${gatewayUrl}, sessionId=${sessionId}, messages count=${messages.length}, userContent="${userContent.slice(0, 80)}..."`);
-
-  const response = await fetch(gatewayUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: 'default',
-      messages,
-      stream: true,
-      session_id: sessionId,
-    }),
-  });
-
-  log?.info?.(`[DingTalk][Gateway] 响应 status=${response.status}, ok=${response.ok}, hasBody=${!!response.body}`);
-
-  if (!response.ok || !response.body) {
-    const errText = response.body ? await response.text() : '(no body)';
-    log?.error?.(`[DingTalk][Gateway] 错误响应: ${errText}`);
-    throw new Error(`Gateway error: ${response.status} - ${errText}`);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const data = line.slice(6).trim();
-      if (data === '[DONE]') return;
-
-      try {
-        const chunk = JSON.parse(data);
-        const content = chunk.choices?.[0]?.delta?.content;
-        if (content) yield content;
-      } catch {}
-    }
-  }
+  return (await axios.post(sessionWebhook, body, {
+    headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
+  })).data;
 }
 
-// ============ 消息处理 ============
+// ============ 消息提取 ============
 
 function extractMessageContent(data: any): { text: string; messageType: string } {
   const msgtype = data.msgtype || 'text';
@@ -488,76 +414,26 @@ function extractMessageContent(data: any): { text: string; messageType: string }
   }
 }
 
-// 发送 Markdown 消息
-async function sendMarkdownMessage(
-  config: any,
-  sessionWebhook: string,
-  title: string,
-  markdown: string,
-  options: any = {},
-): Promise<any> {
-  const token = await getAccessToken(config);
-  let text = markdown;
-  if (options.atUserId) text = `${text} @${options.atUserId}`;
+// ============ 核心消息处理（使用 Moltbot 运行时 API + AI Card） ============
 
-  const body: any = {
-    msgtype: 'markdown',
-    markdown: { title: title || 'Moltbot', text },
-  };
-  if (options.atUserId) body.at = { atUserIds: [options.atUserId], isAtAll: false };
-
-  return (await axios.post(sessionWebhook, body, {
-    headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
-  })).data;
-}
-
-// 发送文本消息
-async function sendTextMessage(
-  config: any,
-  sessionWebhook: string,
-  text: string,
-  options: any = {},
-): Promise<any> {
-  const token = await getAccessToken(config);
-  const body: any = { msgtype: 'text', text: { content: text } };
-  if (options.atUserId) body.at = { atUserIds: [options.atUserId], isAtAll: false };
-
-  return (await axios.post(sessionWebhook, body, {
-    headers: { 'x-acs-dingtalk-access-token': token, 'Content-Type': 'application/json' },
-  })).data;
-}
-
-// 智能选择 text / markdown
-async function sendMessage(
-  config: any,
-  sessionWebhook: string,
-  text: string,
-  options: any = {},
-): Promise<any> {
-  const hasMarkdown = /^[#*>-]|[*_`#\[\]]/.test(text) || text.includes('\n');
-  const useMarkdown = options.useMarkdown !== false && (options.useMarkdown || hasMarkdown);
-
-  if (useMarkdown) {
-    const title = options.title
-      || text.split('\n')[0].replace(/^[#*\s\->]+/, '').slice(0, 20)
-      || 'Moltbot';
-    return sendMarkdownMessage(config, sessionWebhook, title, text, options);
-  }
-  return sendTextMessage(config, sessionWebhook, text, options);
-}
-
-// ============ 核心消息处理 (AI Card Streaming) ============
-
-async function handleDingTalkMessage(params: {
+interface HandleDingTalkMessageParams {
   cfg: ClawdbotConfig;
   accountId: string;
   data: any;
   sessionWebhook: string;
   log?: any;
   dingtalkConfig: any;
-}): Promise<void> {
+}
+
+async function handleDingTalkMessage(params: HandleDingTalkMessageParams): Promise<void> {
   const { cfg, accountId, data, sessionWebhook, log, dingtalkConfig } = params;
   const rt = getRuntime();
+
+  // 过滤机器人自身消息
+  if (data.senderId === data.chatbotUserId || data.senderStaffId === data.chatbotUserId) {
+    log?.debug?.('[DingTalk] 忽略机器人自身消息');
+    return;
+  }
 
   const content = extractMessageContent(data);
   if (!content.text) return;
@@ -565,106 +441,148 @@ async function handleDingTalkMessage(params: {
   const isDirect = data.conversationType === '1';
   const senderId = data.senderStaffId || data.senderId;
   const senderName = data.senderNick || 'Unknown';
+  const groupId = data.conversationId;
+  const groupName = data.conversationTitle || 'Group';
 
-  // 生成 session ID: 使用 conversationId (群聊) 或 conversationId + senderId (私聊)
-  // 这样每个群聊有独立的 session，每个私聊也有独立的 session
-  const conversationId = data.conversationId || data.openThreadId || '';
-  const sessionId = isDirect ? `dingtalk:dm:${conversationId}` : `dingtalk:group:${conversationId}`;
+  // 使用 Moltbot 运行时 API 解析路由
+  const route = rt.channel.routing.resolveAgentRoute({
+    cfg,
+    channel: 'dingtalk',
+    accountId,
+    peer: { kind: isDirect ? 'dm' : 'group', id: isDirect ? senderId : groupId },
+  });
 
-  log?.info?.(`[DingTalk] 收到消息: from=${senderName} sessionId=${sessionId} text="${content.text.slice(0, 50)}..."`);
+  const storePath = rt.channel.session.resolveStorePath(cfg.session?.store, { agentId: route.agentId });
+  const envelopeOptions = rt.channel.reply.resolveEnvelopeFormatOptions(cfg);
+  const previousTimestamp = rt.channel.session.readSessionUpdatedAt({ storePath, sessionKey: route.sessionKey });
 
-  // 构建 system prompts & 获取 oapi token（用于图片后处理）
-  const systemPrompts: string[] = [];
+  const fromLabel = isDirect ? `${senderName} (${senderId})` : `${groupName} - ${senderName}`;
+  const body = rt.channel.reply.formatInboundEnvelope({
+    channel: 'DingTalk',
+    from: fromLabel,
+    timestamp: data.createAt,
+    body: content.text,
+    chatType: isDirect ? 'direct' : 'group',
+    sender: { name: senderName, id: senderId },
+    previousTimestamp,
+    envelope: envelopeOptions,
+  });
+
+  const to = isDirect ? senderId : groupId;
+  const ctx = rt.channel.reply.finalizeInboundContext({
+    Body: body,
+    RawBody: content.text,
+    CommandBody: content.text,
+    From: to,
+    To: to,
+    SessionKey: route.sessionKey,
+    AccountId: accountId,
+    ChatType: isDirect ? 'direct' : 'group',
+    ConversationLabel: fromLabel,
+    GroupSubject: isDirect ? undefined : groupName,
+    SenderName: senderName,
+    SenderId: senderId,
+    Provider: 'dingtalk',
+    Surface: 'dingtalk',
+    MessageSid: data.msgId,
+    Timestamp: data.createAt,
+    CommandAuthorized: true,
+    OriginatingChannel: 'dingtalk',
+    OriginatingTo: to,
+  });
+
+  // 记录入站 session（这样历史就会被保存）
+  await rt.channel.session.recordInboundSession({
+    storePath,
+    sessionKey: ctx.SessionKey || route.sessionKey,
+    ctx,
+    updateLastRoute: { sessionKey: route.mainSessionKey, channel: 'dingtalk', to, accountId },
+  });
+
+  log?.info?.(`[DingTalk] Inbound: from=${senderName} sessionKey=${route.sessionKey} text="${content.text.slice(0, 50)}..."`);
+
+  // 准备 oapiToken（用于图片后处理）
   let oapiToken: string | null = null;
-
   if (dingtalkConfig.enableMediaUpload !== false) {
-    // 添加图片使用提示（告诉 LLM 直接输出本地路径）
-    systemPrompts.push(buildMediaSystemPrompt());
-    // 获取 token 用于后处理上传
     oapiToken = await getOapiAccessToken(dingtalkConfig);
-    log?.info?.(`[DingTalk][Media] oapiToken 获取${oapiToken ? '成功' : '失败'}`);
-  } else {
-    log?.info?.(`[DingTalk][Media] enableMediaUpload=false，跳过`);
-  }
-
-  // 自定义 system prompt
-  if (dingtalkConfig.systemPrompt) {
-    systemPrompts.push(dingtalkConfig.systemPrompt);
   }
 
   // 尝试创建 AI Card
   const card = await createAICard(dingtalkConfig, data, log);
 
-  if (card) {
-    // ===== AI Card 流式模式 =====
-    log?.info?.(`[DingTalk] AI Card 创建成功: ${card.cardInstanceId}`);
+  // 用于收集响应内容
+  let accumulatedContent = '';
+  let lastUpdateTime = 0;
+  const updateInterval = 300; // 节流更新间隔
 
-    let accumulated = '';
-    let lastUpdateTime = 0;
-    const updateInterval = 300; // 最小更新间隔 ms
-    let chunkCount = 0;
-
-    try {
-      log?.info?.(`[DingTalk] 开始请求 Gateway 流式接口...`);
-      for await (const chunk of streamFromGateway(content.text, systemPrompts, sessionId, dingtalkConfig.gatewayToken, log)) {
-        accumulated += chunk;
-        chunkCount++;
-
-        if (chunkCount <= 3) {
-          log?.info?.(`[DingTalk] Gateway chunk #${chunkCount}: "${chunk.slice(0, 50)}..." (accumulated=${accumulated.length})`);
-        }
-
-        // 节流更新，避免过于频繁
-        const now = Date.now();
-        if (now - lastUpdateTime >= updateInterval) {
-          await streamAICard(card, accumulated, false, log);
-          lastUpdateTime = now;
-        }
-      }
-
-      log?.info?.(`[DingTalk] Gateway 流完成，共 ${chunkCount} chunks, ${accumulated.length} 字符`);
-
-      // 后处理：上传本地图片到钉钉，替换 file:// 路径为 media_id
-      log?.info?.(`[DingTalk][Media] 开始后处理，oapiToken=${oapiToken ? '有' : '无'}，内容片段="${accumulated.slice(0, 200)}..."`);
-      accumulated = await processLocalImages(accumulated, oapiToken, log);
-
-      // 完成
-      await finishAICard(card, accumulated, log);
-      log?.info?.(`[DingTalk] 流式响应完成，共 ${accumulated.length} 字符`);
-
-    } catch (err: any) {
-      log?.error?.(`[DingTalk] Gateway 调用失败: ${err.message}`);
-      log?.error?.(`[DingTalk] 错误详情: ${err.stack}`);
-      accumulated += `\n\n⚠️ 响应中断: ${err.message}`;
+  // 创建 dispatcher，将响应通过 AI Card 发送
+  const { dispatcher, replyOptions, markDispatchIdle } = rt.channel.reply.createReplyDispatcherWithTyping({
+    responsePrefix: '',
+    deliver: async (payload: any, { kind }: { kind?: string }) => {
       try {
-        await finishAICard(card, accumulated, log);
-      } catch (finishErr: any) {
-        log?.error?.(`[DingTalk] 错误恢复 finish 也失败: ${finishErr.message}`);
+        const textToSend = payload.markdown || payload.text || '';
+        if (!textToSend) return { ok: true };
+
+        // 累积内容
+        accumulatedContent += textToSend;
+
+        // 如果有 AI Card，流式更新
+        if (card) {
+          const now = Date.now();
+          if (kind === 'final' || now - lastUpdateTime >= updateInterval) {
+            // 后处理：上传本地图片
+            const processedContent = oapiToken
+              ? await processLocalImages(accumulatedContent, oapiToken, log)
+              : accumulatedContent;
+
+            if (kind === 'final') {
+              await finishAICard(card, processedContent, log);
+              log?.info?.(`[DingTalk] 最终回复: ${processedContent.length} 字符`);
+            } else {
+              await streamAICard(card, processedContent, false, log);
+              lastUpdateTime = now;
+            }
+          }
+        } else {
+          // 降级：普通消息（只发 final）
+          if (kind === 'final') {
+            const processedContent = oapiToken
+              ? await processLocalImages(accumulatedContent, oapiToken, log)
+              : accumulatedContent;
+            await sendMessage(dingtalkConfig, sessionWebhook, processedContent, {
+              atUserId: !isDirect ? senderId : null,
+              useMarkdown: true,
+            });
+            log?.info?.(`[DingTalk] 普通消息回复: ${processedContent.length} 字符`);
+          }
+        }
+        return { ok: true };
+      } catch (err: any) {
+        log?.error?.(`[DingTalk] Reply failed: ${err.message}`);
+        return { ok: false, error: err.message };
       }
-    }
+    },
+  });
 
-  } else {
-    // ===== 降级：普通消息模式 =====
-    log?.warn?.(`[DingTalk] AI Card 创建失败，降级为普通消息`);
+  // 添加 system prompt（如果需要图片上传）
+  if (dingtalkConfig.enableMediaUpload !== false && oapiToken) {
+    // 通过 extraSystemPrompt 传递图片使用提示
+    replyOptions.extraSystemPrompt = buildMediaSystemPrompt();
+    log?.info?.(`[DingTalk][Media] 已注入图片上传提示`);
+  }
 
-    let fullResponse = '';
-    try {
-      for await (const chunk of streamFromGateway(content.text, systemPrompts, sessionId, dingtalkConfig.gatewayToken, log)) {
-        fullResponse += chunk;
-      }
+  // 自定义 system prompt
+  if (dingtalkConfig.systemPrompt) {
+    replyOptions.extraSystemPrompt = (replyOptions.extraSystemPrompt || '') + '\n\n' + dingtalkConfig.systemPrompt;
+  }
 
-      await sendMessage(dingtalkConfig, sessionWebhook, fullResponse || '（无响应）', {
-        atUserId: !isDirect ? senderId : null,
-        useMarkdown: true,
-      });
-      log?.info?.(`[DingTalk] 普通消息回复完成，共 ${fullResponse.length} 字符`);
-
-    } catch (err: any) {
-      log?.error?.(`[DingTalk] Gateway 调用失败: ${err.message}`);
-      await sendMessage(dingtalkConfig, sessionWebhook, `抱歉，处理请求时出错: ${err.message}`, {
-        atUserId: !isDirect ? senderId : null,
-      });
-    }
+  try {
+    // 使用 Moltbot 的 dispatchReplyFromConfig 处理消息
+    // 这会自动使用 session 历史记录
+    await rt.channel.reply.dispatchReplyFromConfig({ ctx, cfg, dispatcher, replyOptions });
+    log?.info?.(`[DingTalk] 消息处理完成`);
+  } finally {
+    markDispatchIdle();
   }
 }
 
@@ -676,7 +594,7 @@ const meta = {
   selectionLabel: 'DingTalk (钉钉)',
   docsPath: '/channels/dingtalk',
   docsLabel: 'dingtalk',
-  blurb: '钉钉企业内部机器人，使用 Stream 模式，无需公网 IP，支持 AI Card 流式响应。',
+  blurb: '钉钉企业内部机器人，使用 Stream 模式，无需公网 IP，支持 AI Card 流式响应和 Session 管理。',
   order: 70,
   aliases: ['dd', 'ding'],
 };
@@ -706,7 +624,7 @@ const dingtalkPlugin = {
         dmPolicy: { type: 'string', enum: ['open', 'pairing', 'allowlist'], default: 'open' },
         allowFrom: { type: 'array', items: { type: 'string' }, description: 'Allowed sender IDs' },
         groupPolicy: { type: 'string', enum: ['open', 'allowlist'], default: 'open' },
-        gatewayToken: { type: 'string', default: '', description: 'Gateway auth token (Bearer)' },
+        gatewayToken: { type: 'string', default: '', description: 'Gateway auth token (Bearer) - Not needed with runtime API' },
         debug: { type: 'boolean', default: false },
       },
       required: ['clientId', 'clientSecret'],
@@ -791,11 +709,9 @@ const dingtalkPlugin = {
       client.registerCallbackListener(TOPIC_ROBOT, async (res: any) => {
         try {
           const messageId = res.headers?.messageId;
-          ctx.log?.info?.(`[DingTalk] 收到 Stream 回调, messageId=${messageId}, headers=${JSON.stringify(res.headers)}`);
-          ctx.log?.info?.(`[DingTalk] 原始 data: ${typeof res.data === 'string' ? res.data.slice(0, 500) : JSON.stringify(res.data).slice(0, 500)}`);
           const data = JSON.parse(res.data);
 
-          // 消息去重：使用 msgId 而非 messageId（messageId 是回调ID，msgId 是消息ID）
+          // 消息去重
           const msgId = data.msgId;
           if (msgId && isMessageProcessed(msgId)) {
             ctx.log?.info?.(`[DingTalk] 消息已处理过，跳过: msgId=${msgId}`);
@@ -873,7 +789,7 @@ const dingtalkPlugin = {
 const plugin = {
   id: 'dingtalk-connector',
   name: 'DingTalk Channel',
-  description: 'DingTalk (钉钉) messaging channel via Stream mode with AI Card streaming',
+  description: 'DingTalk (钉钉) messaging channel via Stream mode with AI Card streaming and session management',
   configSchema: {
     type: 'object',
     additionalProperties: true,
@@ -890,9 +806,9 @@ const plugin = {
       const result = await dingtalkPlugin.status.probe({ cfg });
       respond(result.ok, result);
     });
-    api.logger?.info('[DingTalk] 插件已注册');
+    api.logger?.info('[DingTalk] 插件已注册 (支持 Session 管理 + AI Card 流式响应)');
   },
 };
 
 export default plugin;
-export { dingtalkPlugin, sendMessage, sendTextMessage, sendMarkdownMessage };
+export { dingtalkPlugin, sendMessage, buildMediaSystemPrompt, processLocalImages };
