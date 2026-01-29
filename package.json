@@ -5,7 +5,10 @@
   "main": "plugin.ts",
   "type": "module",
   "scripts": {
-    "build": "echo 'No build needed - jiti loads TS at runtime'"
+    "build": "echo 'No build needed - jiti loads TS at runtime'",
+    "test": "node --test test_*.js",
+    "test:dedup": "node --test test_dedup.js",
+    "test:plugin": "node --test test_plugin.test.js"
   },
   "keywords": ["moltbot", "dingtalk", "channel", "stream", "ai-card"],
   "author": "DingTalk Real Team",

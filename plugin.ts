@@ -25,6 +25,31 @@ function getRuntime(): PluginRuntime {
 let accessToken: string | null = null;
 let accessTokenExpiry = 0;
 
+// ============ 消息去重缓存 ============
+// 使用 Set 存储已处理的 msgId，避免重复处理
+const processedMsgIds = new Set<string>();
+const PROCESSED_MSGS_TTL = 5 * 60 * 1000; // 5分钟过期
+
+// 定期清理过期的 msgId
+setInterval(() => {
+  const now = Date.now();
+  for (const msgId of processedMsgIds) {
+    const timestamp = parseInt(msgId.split('|')[1] || '0');
+    if (now - timestamp > PROCESSED_MSGS_TTL) {
+      processedMsgIds.delete(msgId);
+    }
+  }
+}, 60 * 1000); // 每分钟清理一次
+
+function isMessageProcessed(msgId: string): boolean {
+  const key = `${msgId}|${Date.now()}`;
+  if (processedMsgIds.has(msgId)) {
+    return true;
+  }
+  processedMsgIds.add(msgId);
+  return false;
+}
+
 async function getAccessToken(config: any): Promise<string> {
   const now = Date.now();
   if (accessToken && accessTokenExpiry > now + 60_000) {
@@ -290,7 +315,7 @@ async function streamAICard(
           msgContent: '',
           staticMsgContent: '',
           sys_full_json_obj: JSON.stringify({
-            order: ['msgTitle', 'msgContent', 'staticMsgContent', 'msgTextList', 'msgImages', 'msgSlider', 'msgButtons'],
+            order: ['msgTitle', 'msgContent', 'staticMsgContent', 'msgTextList', 'msgImages', 'msgButtons'],
           }),
         },
       },
@@ -351,7 +376,7 @@ async function finishAICard(
         msgContent: content,
         staticMsgContent: '',
         sys_full_json_obj: JSON.stringify({
-          order: ['msgTitle', 'msgContent', 'staticMsgContent', 'msgTextList', 'msgImages', 'msgSlider', 'msgButtons'],
+          order: ['msgTitle', 'msgContent', 'staticMsgContent', 'msgTextList', 'msgImages', 'msgButtons'],
         }),
       },
     },
@@ -373,6 +398,7 @@ async function finishAICard(
 async function* streamFromGateway(
   userContent: string,
   systemPrompts: string[],
+  sessionId: string,
   gatewayToken?: string,
   log?: any,
 ): AsyncGenerator<string, void, unknown> {
@@ -390,7 +416,7 @@ async function* streamFromGateway(
     headers['Authorization'] = `Bearer ${gatewayToken}`;
   }
 
-  log?.info?.(`[DingTalk][Gateway] POST ${gatewayUrl}, messages count=${messages.length}, userContent="${userContent.slice(0, 80)}..."`);
+  log?.info?.(`[DingTalk][Gateway] POST ${gatewayUrl}, sessionId=${sessionId}, messages count=${messages.length}, userContent="${userContent.slice(0, 80)}..."`);
 
   const response = await fetch(gatewayUrl, {
     method: 'POST',
@@ -399,6 +425,7 @@ async function* streamFromGateway(
       model: 'default',
       messages,
       stream: true,
+      session_id: sessionId,
     }),
   });
 
@@ -539,7 +566,12 @@ async function handleDingTalkMessage(params: {
   const senderId = data.senderStaffId || data.senderId;
   const senderName = data.senderNick || 'Unknown';
 
-  log?.info?.(`[DingTalk] 收到消息: from=${senderName} text="${content.text.slice(0, 50)}..."`);
+  // 生成 session ID: 使用 conversationId (群聊) 或 conversationId + senderId (私聊)
+  // 这样每个群聊有独立的 session，每个私聊也有独立的 session
+  const conversationId = data.conversationId || data.openThreadId || '';
+  const sessionId = isDirect ? `dingtalk:dm:${conversationId}` : `dingtalk:group:${conversationId}`;
+
+  log?.info?.(`[DingTalk] 收到消息: from=${senderName} sessionId=${sessionId} text="${content.text.slice(0, 50)}..."`);
 
   // 构建 system prompts & 获取 oapi token（用于图片后处理）
   const systemPrompts: string[] = [];
@@ -574,7 +606,7 @@ async function handleDingTalkMessage(params: {
 
     try {
       log?.info?.(`[DingTalk] 开始请求 Gateway 流式接口...`);
-      for await (const chunk of streamFromGateway(content.text, systemPrompts, dingtalkConfig.gatewayToken, log)) {
+      for await (const chunk of streamFromGateway(content.text, systemPrompts, sessionId, dingtalkConfig.gatewayToken, log)) {
         accumulated += chunk;
         chunkCount++;
 
@@ -617,7 +649,7 @@ async function handleDingTalkMessage(params: {
 
     let fullResponse = '';
     try {
-      for await (const chunk of streamFromGateway(content.text, systemPrompts, dingtalkConfig.gatewayToken, log)) {
+      for await (const chunk of streamFromGateway(content.text, systemPrompts, sessionId, dingtalkConfig.gatewayToken, log)) {
         fullResponse += chunk;
       }
 
@@ -762,6 +794,14 @@ const dingtalkPlugin = {
           ctx.log?.info?.(`[DingTalk] 收到 Stream 回调, messageId=${messageId}, headers=${JSON.stringify(res.headers)}`);
           ctx.log?.info?.(`[DingTalk] 原始 data: ${typeof res.data === 'string' ? res.data.slice(0, 500) : JSON.stringify(res.data).slice(0, 500)}`);
           const data = JSON.parse(res.data);
+
+          // 消息去重：使用 msgId 而非 messageId（messageId 是回调ID，msgId 是消息ID）
+          const msgId = data.msgId;
+          if (msgId && isMessageProcessed(msgId)) {
+            ctx.log?.info?.(`[DingTalk] 消息已处理过，跳过: msgId=${msgId}`);
+            if (messageId) client.socketCallBackResponse(messageId, { success: true });
+            return;
+          }
 
           await handleDingTalkMessage({
             cfg,
